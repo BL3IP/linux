@@ -153,11 +153,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ["nscloud-ubuntu-24.04-arm64-16x32","nscloud-ubuntu-24.04-arm64-32x64"]
+        runner: [["namespace-profile-linux-arm64-8x16"],["nscloud-ubuntu-24.04-arm64-32x64-with-cache","nscloud-cache-tag-bench-kernel","nscloud-cache-size-20gb"]]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 345
     concurrency:
-      group: bench-${{ matrix.runner }}-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
+      group: bench-${{ matrix.runner[0] }}-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -198,12 +198,16 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc --version
 
-      - name: Restore toolchain cache
-        id: tc-cache
-        uses: actions/cache@v4
+      - name: Attach the Namespace cache volume
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
-          path: ~/tc
-          key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
+          path: |
+            ~/tc
+            ~/kernel-ccache
+      - id: tc-cache
+        run: |
+          df -h ~/tc; du -sh ~/tc ~/kernel-ccache || true
+          if [ -x ~/tc/bindgen/bin/bindgen ] && [ -x ~/tc/pahole/bin/pahole ] && [ -x ~/tc/llvm/bin/clang ]; then echo cache-hit=true >> "$GITHUB_OUTPUT"; fi
 
       - name: Install LLVM, bindgen and pahole
         if: steps.tc-cache.outputs.cache-hit != 'true'
@@ -231,21 +235,9 @@ jobs:
           LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
             bindgen-cli --version "$BINDGEN_VERSION"
 
-      # Restore only compiler objects. Each build still creates its own output
-      # tree and module signing key. Only successful main pushes seed later runs.
-      - name: Restore kernel compiler objects
-        id: objects
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-${{ needs.plan.outputs.sha }}
-          restore-keys: |
-            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ hashFiles('arch/arm64/configs/aurora_defconfig', 'arch/arm64/configs/asahi.config') }}-
-            kernel-v2-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
-
       - name: Build
         env:
-          CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          CCACHE_DIR: /home/runner/kernel-ccache
           CCACHE_MAXSIZE: 5G
           CCACHE_COMPRESSION: 'true'
           CCACHE_COMPRESSIONLEVEL: '6'
@@ -277,15 +269,8 @@ jobs:
       - id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ matrix.runner }}-kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}
+          name: bench-${{ matrix.runner[0] }}-kernel-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.sha }}
           path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
-
-      - name: Save kernel compiler objects from main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ runner.temp }}/kernel-ccache
-          key: ${{ steps.objects.outputs.cache-primary-key }}
 
