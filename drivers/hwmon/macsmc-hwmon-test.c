@@ -2460,6 +2460,73 @@ static void macsmc_fan_test_cooling_guard_pm(struct kunit *test)
 	fan_test_released(test, t);
 }
 
+/* Lets @ms pass for the ramp of every fan, then runs the watch. */
+static void fan_test_ramp(struct macsmc_fan_test *t, unsigned int ms)
+{
+	t->fans[0].ramp_jiffies -= msecs_to_jiffies(ms);
+	t->fans[1].ramp_jiffies -= msecs_to_jiffies(ms);
+	fan_test_watch(t);
+}
+
+/* A kernel request raises the fans at once, lowers them gradually, then lets go. */
+static void macsmc_fan_test_ramp_down(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	u32 half;
+
+	fan_test_cooling_init(test, t);
+	t->hwmon.fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(t->hwmon.dev, 1000, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	/* The next request, a second later, is for nothing. */
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(t->hwmon.dev, 0, 0), 0);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_TRUE(test, macsmc_hwmon_fan_ramping(&t->hwmon, &t->fans[0]));
+	fan_test_ramp(t, MACSMC_FAN_RAMP_DOWN_MS / 2);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+	half = t->target[0];
+
+	/* A small request does not pull it down, a large one takes it up at once. */
+	macsmc_hwmon_fans_request(t->hwmon.dev, 1, 0);
+	KUNIT_EXPECT_GE(test, t->target[0], half - (half >> 10));
+	macsmc_hwmon_fans_request(t->hwmon.dev, 1000, 0);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(t->hwmon.dev, 0, 0), 0);
+	fan_test_ramp(t, MACSMC_FAN_RAMP_DOWN_MS);
+	fan_test_released(test, t);
+}
+
+/* The guard's maximum ends in the same ramp, also when nothing else is asked for. */
+static void macsmc_fan_test_guard_ramp_down(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_cooling_init(test, t);
+	t->hwmon.fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(t->hwmon.dev, 100, 0), 0);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	fan_test_watch(t);
+	KUNIT_ASSERT_TRUE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(t->hwmon.dev, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+	fan_test_ramp(t, MACSMC_FAN_RAMP_DOWN_MS / 2);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+
+	/* Suspend does not wait for the ramp. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_suspend(t->hwmon.dev), 0);
+	fan_test_released(test, t);
+}
+
 /*
  * Binned SKUs can carry fused-off guard sensors that never return a valid
  * reading: skip them while other guard sensors work, but fail closed once a
@@ -3223,6 +3290,8 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),
 	KUNIT_CASE(macsmc_fan_test_cooling_guard_pm),
+	KUNIT_CASE(macsmc_fan_test_ramp_down),
+	KUNIT_CASE(macsmc_fan_test_guard_ramp_down),
 	KUNIT_CASE(macsmc_fan_test_guard_skips_never_valid),
 	KUNIT_CASE(macsmc_fan_test_cooling_smc_floor),
 #endif
